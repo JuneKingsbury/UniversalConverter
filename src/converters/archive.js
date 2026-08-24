@@ -37,12 +37,11 @@ class ArchiveConverter extends BaseConverter {
 
 async function extractArchive(buffer, format, filename) {
   if (format === 'zip') {
-    const JSZip = (await import('jszip')).default;
-    const zip = await JSZip.loadAsync(buffer);
+    const { unzipSync } = await import('fflate');
+    const unzipped = unzipSync(new Uint8Array(buffer));
     const files = [];
-    for (const [path, entry] of Object.entries(zip.files)) {
-      if (!entry.dir) {
-        const data = await entry.async('uint8array');
+    for (const [path, data] of Object.entries(unzipped)) {
+      if (data.length > 0) {
         files.push({ path, data });
       }
     }
@@ -70,13 +69,13 @@ async function extractArchive(buffer, format, filename) {
 
 async function createArchive(files, format) {
   if (format === 'zip') {
-    const JSZip = (await import('jszip')).default;
-    const zip = new JSZip();
+    const { zipSync } = await import('fflate');
+    const zipData = {};
     for (const f of files) {
-      zip.file(f.path, f.data);
+      zipData[f.path] = [f.data, { level: 6 }];
     }
-    const blob = await zip.generateAsync({ type: 'blob' });
-    return blob;
+    const zipped = zipSync(zipData);
+    return new Blob([zipped], { type: 'application/zip' });
   }
 
   if (format === 'tar') {

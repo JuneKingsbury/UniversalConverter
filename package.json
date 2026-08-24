@@ -12,13 +12,10 @@
     "@ffmpeg/ffmpeg": "^0.12.15",
     "@ffmpeg/util": "^0.12.1",
     "fflate": "^0.8.2",
-    "jspdf": "^2.5.2",
-    "jszip": "^3.10.1",
     "mammoth": "^1.8.0",
     "marked": "^15.0.4",
     "opentype.js": "^1.3.4",
-    "wawoff2": "^2.0.1",
-    "xlsx": "^0.18.5"
+    "wawoff2": "^2.0.1"
   },
   "devDependencies": {
     "vite": "^6.0.0"

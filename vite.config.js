@@ -7,10 +7,8 @@ export default defineConfig({
       output: {
         manualChunks: {
           ffmpeg: ['@ffmpeg/ffmpeg', '@ffmpeg/util'],
-          sheetjs: ['xlsx'],
-          pdf: ['jspdf'],
           fonts: ['opentype.js'],
-          archive: ['jszip', 'fflate'],
+          archive: ['fflate'],
         },
       },
     },

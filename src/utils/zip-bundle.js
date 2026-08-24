@@ -1,10 +1,12 @@
 export async function bundleAsZip(files) {
-  const JSZip = (await import('jszip')).default;
-  const zip = new JSZip();
+  const { zipSync, strToU8 } = await import('fflate');
 
+  const zipData = {};
   for (const { filename, blob } of files) {
-    zip.file(filename, blob);
+    const buffer = await blob.arrayBuffer();
+    zipData[filename] = [new Uint8Array(buffer), { level: 6 }];
   }
 
-  return await zip.generateAsync({ type: 'blob' });
+  const zipped = zipSync(zipData);
+  return new Blob([zipped], { type: 'application/zip' });
 }
