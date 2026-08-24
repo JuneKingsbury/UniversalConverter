@@ -27,11 +27,9 @@ class DataConverter extends BaseConverter {
     let rows = [];
 
     if (inputExt === 'xlsx' || inputExt === 'ods') {
-      const XLSX = await import('xlsx');
+      const { readXlsx } = await import('../utils/xlsx-lite.js');
       const buffer = await file.arrayBuffer();
-      const workbook = XLSX.read(buffer);
-      const sheet = workbook.Sheets[workbook.SheetNames[0]];
-      rows = XLSX.utils.sheet_to_json(sheet, { header: 1 });
+      rows = readXlsx(buffer);
     } else if (inputExt === 'csv') {
       const text = await file.text();
       rows = parseCSV(text, ',');
@@ -70,14 +68,8 @@ class DataConverter extends BaseConverter {
       const xml = rowsToXML(rows);
       outputBlob = new Blob([xml], { type: 'application/xml' });
     } else if (targetFormat === 'xlsx') {
-      const XLSX = await import('xlsx');
-      const ws = XLSX.utils.aoa_to_sheet(rows);
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
-      const buffer = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
-      outputBlob = new Blob([buffer], {
-        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      });
+      const { writeXlsx } = await import('../utils/xlsx-lite.js');
+      outputBlob = writeXlsx(rows);
     }
 
     onProgress(1);

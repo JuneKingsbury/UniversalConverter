@@ -75,8 +75,7 @@ class DocumentConverter extends BaseConverter {
       const fullHtml = `<!DOCTYPE html>\n<html><head><meta charset="utf-8"></head><body>${html}</body></html>`;
       outputBlob = new Blob([fullHtml], { type: 'text/html' });
     } else if (targetFormat === 'pdf') {
-      const { jsPDF } = await import('jspdf');
-      const doc = new jsPDF();
+      const { generatePdf } = await import('../utils/pdf-writer.js');
 
       let plainText = text;
       if (inputExt === 'md') {
@@ -89,18 +88,7 @@ class DocumentConverter extends BaseConverter {
         plainText = parsed.body.textContent || '';
       }
 
-      const lines = doc.splitTextToSize(plainText, 180);
-      let y = 15;
-      for (const line of lines) {
-        if (y > 280) {
-          doc.addPage();
-          y = 15;
-        }
-        doc.text(line, 15, y);
-        y += 6;
-      }
-
-      outputBlob = doc.output('blob');
+      outputBlob = generatePdf(plainText);
     }
 
     onProgress(1);
