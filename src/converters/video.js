@@ -1,17 +1,20 @@
 import { BaseConverter } from './base-converter.js';
 import { registry } from '../core/registry.js';
+import { runFFmpeg, getFFmpeg } from '../utils/ffmpeg-runner.js';
+import { getMimeType } from '../utils/mime-map.js';
 
-const CODEC_ARGS = {
-  mp4: ['-c:v', 'libx264', '-preset', 'fast', '-crf', '23', '-c:a', 'aac'],
-  webm: ['-c:v', 'libvpx-vp9', '-crf', '30', '-b:v', '0', '-c:a', 'libopus'],
-  ogv: ['-c:v', 'libtheora', '-q:v', '7', '-c:a', 'libvorbis'],
-  gif: ['-vf', 'fps=10,scale=480:-1:flags=lanczos', '-loop', '0'],
+// H.264/VP9/Theora in yuv420p require even frame dimensions; odd-sized inputs
+// (common with screen recordings) otherwise fail with "not divisible by 2".
+const EVEN_DIMENSIONS = 'scale=trunc(iw/2)*2:trunc(ih/2)*2';
+
+export const VIDEO_CODEC_ARGS = {
+  mp4: ['-vf', EVEN_DIMENSIONS, '-c:v', 'libx264', '-preset', 'fast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart'],
+  webm: ['-vf', EVEN_DIMENSIONS, '-c:v', 'libvpx-vp9', '-crf', '30', '-b:v', '0', '-row-mt', '1', '-deadline', 'realtime', '-cpu-used', '8', '-pix_fmt', 'yuv420p', '-c:a', 'libopus'],
+  ogv: ['-vf', EVEN_DIMENSIONS, '-c:v', 'libtheora', '-q:v', '7', '-pix_fmt', 'yuv420p', '-c:a', 'libvorbis'],
+  gif: ['-vf', 'fps=10,scale=480:-1:flags=lanczos', '-an', '-loop', '0'],
 };
 
 class VideoConverter extends BaseConverter {
-  #ffmpeg = null;
-  #initialized = false;
-
   get category() {
     return 'video';
   }
@@ -20,7 +23,7 @@ class VideoConverter extends BaseConverter {
     return [
       { extension: 'mp4', mimeTypes: ['video/mp4'] },
       { extension: 'webm', mimeTypes: ['video/webm'] },
-      { extension: 'avi', mimeTypes: ['video/x-msvideo'] },
+      { extension: 'avi', mimeTypes: ['video/x-msvideo', 'video/avi'] },
       { extension: 'mov', mimeTypes: ['video/quicktime'] },
       { extension: 'mkv', mimeTypes: ['video/x-matroska'] },
       { extension: 'flv', mimeTypes: ['video/x-flv'] },
@@ -29,48 +32,30 @@ class VideoConverter extends BaseConverter {
   }
 
   get outputFormats() {
-    return ['mp4', 'webm', 'ogv', 'gif'];
+    return Object.keys(VIDEO_CODEC_ARGS);
   }
 
   async initialize() {
-    if (this.#initialized) return;
-
-    const { FFmpeg } = await import('@ffmpeg/ffmpeg');
-    const { fetchFile } = await import('@ffmpeg/util');
-    this._fetchFile = fetchFile;
-
-    this.#ffmpeg = new FFmpeg();
-    await this.#ffmpeg.load();
-    this.#initialized = true;
+    await getFFmpeg();
   }
 
-  async convert(file, targetFormat, onProgress) {
-    await this.initialize();
-    onProgress(0.1);
+  async convert(file, targetFormat, onProgress = () => {}, options = {}) {
+    const args = VIDEO_CODEC_ARGS[targetFormat];
+    if (!args) throw new Error(`Unsupported video output format: ${targetFormat}`);
+    const inputExt = options.inputExtension || file.name.split('.').pop();
 
-    const inputName = `input.${file.name.split('.').pop()}`;
-    const outputName = `output.${targetFormat}`;
-
-    const data = await this._fetchFile(file);
-    await this.#ffmpeg.writeFile(inputName, data);
-    onProgress(0.2);
-
-    this.#ffmpeg.on('progress', ({ progress }) => {
-      onProgress(0.2 + progress * 0.7);
+    onProgress(0.05);
+    const output = await runFFmpeg({
+      file,
+      inputExt,
+      outputExt: targetFormat,
+      args,
+      onProgress: (p) => onProgress(0.1 + p * 0.85),
     });
 
-    const args = ['-i', inputName, ...CODEC_ARGS[targetFormat], outputName];
-    await this.#ffmpeg.exec(args);
-    onProgress(0.9);
-
-    const output = await this.#ffmpeg.readFile(outputName);
-    await this.#ffmpeg.deleteFile(inputName);
-    await this.#ffmpeg.deleteFile(outputName);
-
-    const mimeType = targetFormat === 'gif' ? 'image/gif' : `video/${targetFormat}`;
-    const blob = new Blob([output.buffer], { type: mimeType });
+    const blob = new Blob([output], { type: getMimeType(targetFormat) });
     onProgress(1);
-    return { blob, filename: outputName };
+    return { blob, filename: `converted.${targetFormat}` };
   }
 }
 

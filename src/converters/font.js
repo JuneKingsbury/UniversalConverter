@@ -19,10 +19,10 @@ class FontConverter extends BaseConverter {
     return ['ttf', 'otf', 'woff', 'woff2'];
   }
 
-  async convert(file, targetFormat, onProgress) {
+  async convert(file, targetFormat, onProgress = () => {}, options = {}) {
     onProgress(0.1);
     const buffer = await file.arrayBuffer();
-    const inputExt = file.name.split('.').pop().toLowerCase();
+    const inputExt = (options.inputExtension || file.name.split('.').pop()).toLowerCase();
     onProgress(0.3);
 
     let fontBuffer = buffer;
@@ -37,11 +37,15 @@ class FontConverter extends BaseConverter {
     let outputBlob;
 
     if (targetFormat === 'ttf' || targetFormat === 'otf') {
-      // opentype.js can parse and re-serialize to raw TTF/OTF
+      // Validate the font with opentype.js, then emit the raw sfnt data.
+      // (TTF and OTF share the sfnt container; the outline flavour is preserved.)
       const opentype = await import('opentype.js');
-      const font = opentype.parse(fontBuffer);
-      const outputBuffer = font.download ? fontBuffer : font.toArrayBuffer();
-      outputBlob = new Blob([outputBuffer], { type: `font/${targetFormat}` });
+      try {
+        opentype.parse(fontBuffer);
+      } catch (err) {
+        throw new Error(`Could not read font: ${err.message}`);
+      }
+      outputBlob = new Blob([fontBuffer], { type: `font/${targetFormat}` });
     } else if (targetFormat === 'woff') {
       outputBlob = await compressToWoff(fontBuffer);
     } else if (targetFormat === 'woff2') {
@@ -53,14 +57,16 @@ class FontConverter extends BaseConverter {
   }
 }
 
-async function decompressWoff(buffer, format) {
+export async function decompressWoff(buffer, format) {
   if (format === 'woff2') {
-    // wawoff2 decompression
-    const { decompress } = await import('wawoff2');
-    return await decompress(buffer);
+    const { default: decompress } = await import('woff2-encoder/decompress');
+    const out = await decompress(new Uint8Array(buffer));
+    return toArrayBuffer(out);
   }
   // WOFF1 decompression — manually unwrap the WOFF envelope
   const view = new DataView(buffer);
+  if (view.getUint32(0) !== 0x774f4646) throw new Error('Not a valid WOFF file');
+  const flavor = view.getUint32(4); // original sfnt version (TrueType or 'OTTO')
   const numTables = view.getUint16(12);
   let offset = 44;
   const tables = [];
@@ -73,7 +79,8 @@ async function decompressWoff(buffer, format) {
     const tableOffset = view.getUint32(offset + 4);
     const compLength = view.getUint32(offset + 8);
     const origLength = view.getUint32(offset + 12);
-    tables.push({ tag, tableOffset, compLength, origLength });
+    const checksum = view.getUint32(offset + 16);
+    tables.push({ tag, tableOffset, compLength, origLength, checksum });
     offset += 20;
   }
 
@@ -84,8 +91,10 @@ async function decompressWoff(buffer, format) {
   const outView = new DataView(output.buffer);
 
   // Write sfnt header
-  outView.setUint32(0, 0x00010000); // sfVersion
+  outView.setUint32(0, flavor); // sfVersion
   outView.setUint16(4, numTables);
+  // Table records must be sorted by tag in an sfnt.
+  tables.sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
   const entrySelector = Math.floor(Math.log2(numTables));
   const searchRange = Math.pow(2, entrySelector) * 16;
   outView.setUint16(6, searchRange);
@@ -100,13 +109,14 @@ async function decompressWoff(buffer, format) {
     let tableData;
     if (table.compLength < table.origLength) {
       tableData = inflateSync(src);
+      if (tableData.length !== table.origLength) throw new Error(`Corrupt WOFF table ${table.tag}`);
     } else {
       tableData = src;
     }
 
     // Write table record
     for (let j = 0; j < 4; j++) outView.setUint8(tableRecordOffset + j, table.tag.charCodeAt(j));
-    outView.setUint32(tableRecordOffset + 4, 0); // checksum placeholder
+    outView.setUint32(tableRecordOffset + 4, table.checksum);
     outView.setUint32(tableRecordOffset + 8, tableDataOffset);
     outView.setUint32(tableRecordOffset + 12, table.origLength);
     tableRecordOffset += 16;
@@ -118,7 +128,7 @@ async function decompressWoff(buffer, format) {
   return output.buffer;
 }
 
-async function compressToWoff(fontBuffer) {
+export async function compressToWoff(fontBuffer) {
   // Simple WOFF1 wrapper using fflate for table compression
   const { deflateSync } = await import('fflate');
   const view = new DataView(fontBuffer);
@@ -182,9 +192,15 @@ async function compressToWoff(fontBuffer) {
 }
 
 async function compressToWoff2(fontBuffer) {
-  const { compress } = await import('wawoff2');
-  const result = await compress(fontBuffer);
-  return new Blob([result], { type: 'font/woff2' });
+  const { compress } = await import('woff2-encoder');
+  const result = await compress(new Uint8Array(fontBuffer));
+  return new Blob([toArrayBuffer(result)], { type: 'font/woff2' });
+}
+
+function toArrayBuffer(data) {
+  if (data instanceof ArrayBuffer) return data;
+  const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+  return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
 }
 
 registry.register(new FontConverter());

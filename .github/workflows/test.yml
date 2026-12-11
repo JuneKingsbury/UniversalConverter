@@ -1,0 +1,25 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+        env:
+          PW_CHANNEL: ''
+      - name: Fail if the committed docs/ build is stale
+        run: |
+          git status --porcelain docs
+          test -z "$(git status --porcelain docs)" || (echo "docs/ is out of date: run 'npm run build' and commit it" && exit 1)

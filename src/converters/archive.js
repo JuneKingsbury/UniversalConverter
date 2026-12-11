@@ -10,7 +10,8 @@ class ArchiveConverter extends BaseConverter {
     return [
       { extension: 'zip', mimeTypes: ['application/zip'] },
       { extension: 'tar', mimeTypes: ['application/x-tar'] },
-      { extension: 'gz', mimeTypes: ['application/gzip'] },
+      { extension: 'gz', mimeTypes: ['application/gzip', 'application/x-gzip'] },
+      { extension: 'tgz', mimeTypes: [] },
     ];
   }
 
@@ -18,14 +19,15 @@ class ArchiveConverter extends BaseConverter {
     return ['zip', 'tar', 'gz'];
   }
 
-  async convert(file, targetFormat, onProgress) {
+  async convert(file, targetFormat, onProgress = () => {}, options = {}) {
     onProgress(0.1);
-    const inputExt = file.name.split('.').pop().toLowerCase();
+    const inputExt = (options.inputExtension || file.name.split('.').pop()).toLowerCase();
     const buffer = await file.arrayBuffer();
     onProgress(0.3);
 
     // Extract files from input archive
     const files = await extractArchive(buffer, inputExt, file.name);
+    if (files.length === 0) throw new Error('The archive contains no files');
     onProgress(0.6);
 
     // Re-package into target format
@@ -35,20 +37,21 @@ class ArchiveConverter extends BaseConverter {
   }
 }
 
-async function extractArchive(buffer, format, filename) {
+export async function extractArchive(buffer, format, filename) {
   if (format === 'zip') {
     const { unzipSync } = await import('fflate');
     const unzipped = unzipSync(new Uint8Array(buffer));
     const files = [];
     for (const [path, data] of Object.entries(unzipped)) {
-      if (data.length > 0) {
+      // Skip directory entries and macOS resource-fork metadata.
+      if (!path.endsWith('/') && !path.startsWith('__MACOSX/')) {
         files.push({ path, data });
       }
     }
     return files;
   }
 
-  if (format === 'gz') {
+  if (format === 'gz' || format === 'tgz') {
     const { decompressSync } = await import('fflate');
     const decompressed = decompressSync(new Uint8Array(buffer));
     // Check if it's a tar inside
@@ -56,7 +59,7 @@ async function extractArchive(buffer, format, filename) {
       return parseTar(decompressed);
     }
     // Single file compressed
-    const name = filename.replace(/\.gz$/, '') || 'file';
+    const name = filename.replace(/\.(gz|tgz)$/i, '').split(/[\\/]/).pop() || 'file';
     return [{ path: name, data: decompressed }];
   }
 
@@ -67,12 +70,12 @@ async function extractArchive(buffer, format, filename) {
   return [{ path: 'file', data: new Uint8Array(buffer) }];
 }
 
-async function createArchive(files, format) {
+export async function createArchive(files, format) {
   if (format === 'zip') {
     const { zipSync } = await import('fflate');
     const zipData = {};
     for (const f of files) {
-      zipData[f.path] = [f.data, { level: 6 }];
+      zipData[f.path.replace(/^\/+/, '')] = [f.data, { level: 6 }];
     }
     const zipped = zipSync(zipData);
     return new Blob([zipped], { type: 'application/zip' });
@@ -83,7 +86,7 @@ async function createArchive(files, format) {
     return new Blob([tarData], { type: 'application/x-tar' });
   }
 
-  if (format === 'gz') {
+  if (format === 'gz' || format === 'tgz') {
     const { compressSync } = await import('fflate');
     // If multiple files, tar them first then gzip
     let data;
@@ -97,73 +100,96 @@ async function createArchive(files, format) {
   }
 }
 
-function isTar(data) {
+export function isTar(data) {
   if (data.length < 512) return false;
   // Check for 'ustar' magic at offset 257
   const magic = String.fromCharCode(data[257], data[258], data[259], data[260], data[261]);
-  return magic === 'ustar';
+  if (magic === 'ustar') return true;
+  // Old V7 tars have no magic; fall back to validating the header checksum.
+  const stored = parseInt(readString(data, 148, 8), 8);
+  if (!Number.isFinite(stored)) return false;
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? 32 : data[i];
+  return sum === stored;
 }
 
-function parseTar(data) {
+export function parseTar(data) {
   const files = [];
   let offset = 0;
+  let longName = null;
+  let paxPath = null;
 
-  while (offset < data.length - 512) {
-    const header = data.slice(offset, offset + 512);
+  while (offset + 512 <= data.length) {
+    const header = data.subarray(offset, offset + 512);
 
     // Check for empty block (end of archive)
     if (header.every((b) => b === 0)) break;
 
-    const name = readString(header, 0, 100);
-    const size = parseInt(readString(header, 124, 12), 8) || 0;
+    let name = readString(header, 0, 100);
+    const prefix = readString(header, 345, 155);
+    if (prefix && readString(header, 257, 5) === 'ustar') name = `${prefix}/${name}`;
+    const sizeField = readString(header, 124, 12);
+    const size = parseInt(sizeField, 8) || 0;
     const typeFlag = header[156];
 
     offset += 512;
-
-    if (typeFlag === 0 || typeFlag === 48) {
-      // Regular file
-      const fileData = data.slice(offset, offset + size);
-      files.push({ path: name, data: new Uint8Array(fileData) });
-    }
-
+    const body = data.subarray(offset, offset + size);
     offset += Math.ceil(size / 512) * 512;
+
+    if (typeFlag === 76 /* 'L' GNU long name */) {
+      longName = readString(body, 0, body.length);
+      continue;
+    }
+    if (typeFlag === 120 /* 'x' pax header */) {
+      const m = /\d+ path=([^\n]*)\n/.exec(new TextDecoder().decode(body));
+      if (m) paxPath = m[1];
+      continue;
+    }
+    if (typeFlag === 103 /* 'g' global pax */) continue;
+
+    if (typeFlag === 0 || typeFlag === 48 || typeFlag === 55) {
+      files.push({ path: paxPath || longName || name, data: new Uint8Array(body) });
+    }
+    longName = null;
+    paxPath = null;
   }
 
   return files;
 }
 
-function createTar(files) {
+export function createTar(files) {
   const blocks = [];
+  const encoder = new TextEncoder();
 
   for (const f of files) {
     const header = new Uint8Array(512);
-    const name = f.path.substring(0, 100);
+    const nameBytes = encoder.encode(f.path);
 
-    // Write name
-    for (let i = 0; i < name.length; i++) header[i] = name.charCodeAt(i);
+    if (nameBytes.length > 100) {
+      // GNU long-name extension: a preceding 'L' entry carries the full path.
+      const longHeader = new Uint8Array(512);
+      longHeader.set(encoder.encode('././@LongLink'));
+      writeOctal(longHeader, 100, 8, 0o644);
+      writeOctal(longHeader, 108, 8, 0);
+      writeOctal(longHeader, 116, 8, 0);
+      writeOctal(longHeader, 124, 12, nameBytes.length + 1);
+      writeOctal(longHeader, 136, 12, 0);
+      longHeader[156] = 76; // 'L'
+      writeMagicAndChecksum(longHeader);
+      blocks.push(longHeader);
+      const body = new Uint8Array(Math.ceil((nameBytes.length + 1) / 512) * 512);
+      body.set(nameBytes);
+      blocks.push(body);
+    }
 
-    // File mode
-    writeOctal(header, 100, 8, 0o644);
-    // UID/GID
-    writeOctal(header, 108, 8, 0);
-    writeOctal(header, 116, 8, 0);
-    // Size
+    header.set(nameBytes.subarray(0, 100));
+    writeOctal(header, 100, 8, 0o644); // mode
+    writeOctal(header, 108, 8, 0); // uid
+    writeOctal(header, 116, 8, 0); // gid
     writeOctal(header, 124, 12, f.data.length);
-    // Mtime
     writeOctal(header, 136, 12, Math.floor(Date.now() / 1000));
-    // Type flag (regular file)
-    header[156] = 48;
-    // Magic
-    const magic = 'ustar\x0000';
-    for (let i = 0; i < magic.length; i++) header[257 + i] = magic.charCodeAt(i);
-
-    // Checksum
-    for (let i = 148; i < 156; i++) header[i] = 32;
-    let checksum = 0;
-    for (let i = 0; i < 512; i++) checksum += header[i];
-    writeOctal(header, 148, 7, checksum);
-    header[155] = 32;
-
+    header[156] = 48; // regular file
+    writeMagicAndChecksum(header);
     blocks.push(header);
 
     // File data padded to 512-byte blocks
@@ -185,13 +211,20 @@ function createTar(files) {
   return result;
 }
 
+function writeMagicAndChecksum(header) {
+  const magic = 'ustar\x0000';
+  for (let i = 0; i < magic.length; i++) header[257 + i] = magic.charCodeAt(i);
+  for (let i = 148; i < 156; i++) header[i] = 32;
+  let checksum = 0;
+  for (let i = 0; i < 512; i++) checksum += header[i];
+  writeOctal(header, 148, 7, checksum);
+  header[155] = 32;
+}
+
 function readString(data, offset, length) {
-  let str = '';
-  for (let i = 0; i < length; i++) {
-    if (data[offset + i] === 0) break;
-    str += String.fromCharCode(data[offset + i]);
-  }
-  return str.trim();
+  let end = offset;
+  while (end < offset + length && end < data.length && data[end] !== 0) end++;
+  return new TextDecoder().decode(data.subarray(offset, end)).trim();
 }
 
 function writeOctal(data, offset, length, value) {

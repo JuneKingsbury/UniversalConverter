@@ -20,6 +20,7 @@ export const EXTENSION_TO_MIME = {
   gif: 'image/gif',
   bmp: 'image/bmp',
   tiff: 'image/tiff',
+  tif: 'image/tiff',
   svg: 'image/svg+xml',
   ico: 'image/x-icon',
   avif: 'image/avif',

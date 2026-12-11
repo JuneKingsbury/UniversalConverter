@@ -11,6 +11,8 @@ class DocumentConverter extends BaseConverter {
       { extension: 'txt', mimeTypes: ['text/plain'] },
       { extension: 'md', mimeTypes: ['text/markdown'] },
       { extension: 'html', mimeTypes: ['text/html'] },
+      { extension: 'htm', mimeTypes: [] },
+      { extension: 'markdown', mimeTypes: [] },
       { extension: 'rtf', mimeTypes: ['application/rtf'] },
       { extension: 'docx', mimeTypes: ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'] },
     ];
@@ -20,75 +22,64 @@ class DocumentConverter extends BaseConverter {
     return ['txt', 'md', 'html', 'pdf'];
   }
 
-  async convert(file, targetFormat, onProgress) {
+  async convert(file, targetFormat, onProgress = () => {}, options = {}) {
     onProgress(0.1);
-    const inputExt = file.name.split('.').pop().toLowerCase();
+    const inputExt = (options.inputExtension || file.name.split('.').pop()).toLowerCase();
+
+    // Normalize every input into either HTML or plain/markdown text.
     let text = '';
+    let isHtml = false;
 
     if (inputExt === 'docx') {
       const mammoth = await import('mammoth');
-      const buffer = await file.arrayBuffer();
-      if (targetFormat === 'html' || targetFormat === 'pdf') {
-        const result = await mammoth.convertToHtml({ arrayBuffer: buffer });
-        text = result.value;
+      const arrayBuffer = await file.arrayBuffer();
+      if (targetFormat === 'txt') {
+        text = (await mammoth.extractRawText({ arrayBuffer })).value;
       } else {
-        const result = await mammoth.extractRawText({ arrayBuffer: buffer });
-        text = result.value;
+        text = (await mammoth.convertToHtml({ arrayBuffer })).value;
+        isHtml = true;
       }
     } else if (inputExt === 'rtf') {
-      const raw = await file.text();
-      text = raw.replace(/\{\\[^{}]*\}/g, '').replace(/\\[a-z]+\d*\s?/g, '').replace(/[{}]/g, '');
+      text = rtfToText(await file.text());
     } else {
       text = await file.text();
+      isHtml = inputExt === 'html' || inputExt === 'htm';
     }
+    const isMarkdown = inputExt === 'md' || inputExt === 'markdown';
 
     onProgress(0.5);
 
-    let outputBlob;
-
-    if (targetFormat === 'txt') {
-      let plainText = text;
-      if (inputExt === 'html' || (inputExt === 'docx' && text.startsWith('<'))) {
-        const doc = new DOMParser().parseFromString(text, 'text/html');
-        plainText = doc.body.textContent || '';
-      } else if (inputExt === 'md') {
+    const toPlainText = async () => {
+      if (isHtml) return htmlToText(text);
+      if (isMarkdown) {
         const { marked } = await import('marked');
-        const html = marked(text);
-        const doc = new DOMParser().parseFromString(html, 'text/html');
-        plainText = doc.body.textContent || '';
+        return htmlToText(await marked.parse(text));
       }
-      outputBlob = new Blob([plainText], { type: 'text/plain' });
+      return text;
+    };
+
+    let outputBlob;
+    if (targetFormat === 'txt') {
+      outputBlob = new Blob([await toPlainText()], { type: 'text/plain' });
     } else if (targetFormat === 'md') {
-      let markdown = text;
-      if (inputExt === 'html' || (inputExt === 'docx' && text.startsWith('<'))) {
-        markdown = htmlToMarkdown(text);
-      }
+      const markdown = isHtml ? htmlToMarkdown(text) : text;
       outputBlob = new Blob([markdown], { type: 'text/markdown' });
     } else if (targetFormat === 'html') {
-      let html = text;
-      if (inputExt === 'md') {
+      let html;
+      if (isHtml) html = text;
+      else if (isMarkdown) {
         const { marked } = await import('marked');
-        html = marked(text);
-      } else if (inputExt === 'txt') {
-        html = `<pre>${escapeHtml(text)}</pre>`;
-      }
-      const fullHtml = `<!DOCTYPE html>\n<html><head><meta charset="utf-8"></head><body>${html}</body></html>`;
+        html = await marked.parse(text);
+      } else html = `<pre>${escapeHtml(text)}</pre>`;
+      const fullHtml = isHtml && /<html[\s>]/i.test(html)
+        ? html
+        : `<!DOCTYPE html>\n<html><head><meta charset="utf-8"></head><body>${html}</body></html>`;
       outputBlob = new Blob([fullHtml], { type: 'text/html' });
     } else if (targetFormat === 'pdf') {
       const { generatePdf } = await import('../utils/pdf-writer.js');
-
-      let plainText = text;
-      if (inputExt === 'md') {
-        const { marked } = await import('marked');
-        const html = marked(text);
-        const parsed = new DOMParser().parseFromString(html, 'text/html');
-        plainText = parsed.body.textContent || '';
-      } else if (inputExt === 'html' || (inputExt === 'docx' && text.startsWith('<'))) {
-        const parsed = new DOMParser().parseFromString(text, 'text/html');
-        plainText = parsed.body.textContent || '';
-      }
-
-      outputBlob = generatePdf(plainText);
+      outputBlob = generatePdf(await toPlainText());
+    } else {
+      throw new Error(`Unsupported document output format: ${targetFormat}`);
     }
 
     onProgress(1);
@@ -96,19 +87,108 @@ class DocumentConverter extends BaseConverter {
   }
 }
 
-function htmlToMarkdown(html) {
+function htmlToText(html) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  // Preserve paragraph/line breaks that textContent would otherwise collapse.
+  doc.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
+  doc.querySelectorAll('p, div, li, h1, h2, h3, h4, h5, h6, tr, pre, blockquote').forEach((el) => {
+    el.append('\n');
+  });
+  return (doc.body.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+const RTF_SKIP_DESTINATIONS = new Set([
+  'fonttbl', 'colortbl', 'stylesheet', 'info', 'pict', 'header', 'footer',
+  'headerl', 'headerr', 'footerl', 'footerr', 'listtable', 'listoverridetable',
+  'rsidtbl', 'generator', 'xmlnstbl', 'themedata', 'colorschememapping', 'latentstyles',
+  'datastore', 'filetbl', 'revtbl', 'object',
+]);
+
+/** Minimal RTF to plain-text extraction (skips font tables, pictures, etc.). */
+export function rtfToText(raw) {
+  let out = '';
+  let i = 0;
+  const stack = [];
+  let skip = false;
+  let ucSkip = 1;
+
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === '{') {
+      stack.push(skip);
+      i++;
+    } else if (ch === '}') {
+      skip = stack.length ? stack.pop() : false;
+      i++;
+    } else if (ch === '\\') {
+      const next = raw[i + 1];
+      if (next === '\\' || next === '{' || next === '}') {
+        if (!skip) out += next;
+        i += 2;
+      } else if (next === "'") {
+        if (!skip) out += String.fromCharCode(parseInt(raw.substr(i + 2, 2), 16));
+        i += 4;
+      } else if (next === '*') {
+        skip = true;
+        i += 2;
+      } else if (next === '~') {
+        if (!skip) out += ' ';
+        i += 2;
+      } else if (next === '\n' || next === '\r') {
+        if (!skip) out += '\n';
+        i += 2;
+      } else {
+        const m = /^\\([a-zA-Z]+)(-?\d+)? ?/.exec(raw.slice(i, i + 40));
+        if (!m) {
+          i += 2;
+          continue;
+        }
+        const [token, word, param] = m;
+        i += token.length;
+        if (RTF_SKIP_DESTINATIONS.has(word)) skip = true;
+        if (skip) continue;
+        if (word === 'par' || word === 'line' || word === 'sect' || word === 'row') out += '\n';
+        else if (word === 'tab' || word === 'cell') out += '\t';
+        else if (word === 'uc') ucSkip = Number(param) || 0;
+        else if (word === 'u') {
+          let cp = Number(param);
+          if (cp < 0) cp += 65536;
+          out += String.fromCharCode(cp);
+          i += ucSkip; // skip the ANSI fallback character(s)
+        } else if (word === 'emdash') out += '—';
+        else if (word === 'endash') out += '–';
+        else if (word === 'lquote') out += '‘';
+        else if (word === 'rquote') out += '’';
+        else if (word === 'ldblquote') out += '“';
+        else if (word === 'rdblquote') out += '”';
+        else if (word === 'bullet') out += '•';
+      }
+    } else if (ch === '\r' || ch === '\n') {
+      i++; // raw newlines are not significant in RTF
+    } else {
+      if (!skip) out += ch;
+      i++;
+    }
+  }
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+export function htmlToMarkdown(html) {
   return html
-    .replace(/<h[1-6][^>]*>(.*?)<\/h[1-6]>/gi, (_, content) => `## ${content}\n\n`)
-    .replace(/<p[^>]*>(.*?)<\/p>/gi, '$1\n\n')
+    .replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, level, content) => `${'#'.repeat(Number(level))} ${content}\n\n`)
+    .replace(/<p[^>]*>([\s\S]*?)<\/p>/gi, '$1\n\n')
+    .replace(/<a[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, '[$2]($1)')
     .replace(/<strong[^>]*>(.*?)<\/strong>/gi, '**$1**')
     .replace(/<em[^>]*>(.*?)<\/em>/gi, '*$1*')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<li[^>]*>(.*?)<\/li>/gi, '- $1\n')
     .replace(/<[^>]+>/g, '')
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }

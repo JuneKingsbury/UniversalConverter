@@ -6,18 +6,26 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test",
+    "test:all": "vitest run && playwright test"
   },
   "dependencies": {
+    "@ffmpeg/core": "^0.12.10",
     "@ffmpeg/ffmpeg": "^0.12.15",
     "@ffmpeg/util": "^0.12.1",
     "fflate": "^0.8.2",
     "mammoth": "^1.8.0",
     "marked": "^15.0.4",
     "opentype.js": "^1.3.4",
-    "wawoff2": "^2.0.1"
+    "woff2-encoder": "^2.0.0"
   },
   "devDependencies": {
-    "vite": "^6.0.0"
+    "@playwright/test": "^1.65.2",
+    "happy-dom": "^21.0.4",
+    "vite": "^6.0.0",
+    "vitest": "^5.1.2"
   }
 }

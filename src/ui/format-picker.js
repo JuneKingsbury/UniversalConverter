@@ -10,31 +10,33 @@ export function createFormatPicker(extension, onChange) {
   label.textContent = 'Convert to:';
   wrapper.appendChild(label);
 
-  let selected = formats[0] || null;
+  let selected = null;
+  const buttons = new Map();
 
-  formats.forEach((fmt) => {
+  function select(fmt) {
+    if (!buttons.has(fmt)) return false;
+    selected = fmt;
+    for (const [f, btn] of buttons) {
+      const active = f === fmt;
+      btn.classList.toggle('format-picker__btn--active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+    onChange(fmt);
+    return true;
+  }
+
+  for (const fmt of formats) {
     const btn = document.createElement('button');
     btn.className = 'format-picker__btn';
     btn.textContent = fmt;
     btn.type = 'button';
-
-    if (fmt === selected) {
-      btn.classList.add('format-picker__btn--active');
-    }
-
-    btn.addEventListener('click', () => {
-      wrapper.querySelectorAll('.format-picker__btn').forEach((b) =>
-        b.classList.remove('format-picker__btn--active')
-      );
-      btn.classList.add('format-picker__btn--active');
-      selected = fmt;
-      onChange(fmt);
-    });
-
+    btn.dataset.format = fmt;
+    btn.addEventListener('click', () => select(fmt));
+    buttons.set(fmt, btn);
     wrapper.appendChild(btn);
-  });
+  }
 
-  if (selected) onChange(selected);
+  if (formats.length) select(formats[0]);
 
-  return { el: wrapper, getSelected: () => selected };
+  return { el: wrapper, getSelected: () => selected, select };
 }
